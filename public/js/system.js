@@ -184,9 +184,38 @@ function initTabs(id, attr, getCur, setCur) {
   el.querySelectorAll("span").forEach((s) => s.onclick = () => { setCur(s.dataset[attr]); sync(); refreshHistory(); });
   sync();
 }
+// A time series reads at about 2.4 to 1: taller, its slopes turn into needles.
+const HIST_RATIO = 0.42;
+// Pixels per drawn point: closer, a jittery series is a scribble rather than a curve.
+const HIST_STEP = 5;
+
+/* Consecutive samples of a segment in groups of `per`: their mean, low and high, at
+   the middle of their columns. A group with no value is skipped. */
+export function groupSamples(indexes, valueOf, xOf, per) {
+  const out = [];
+  for (let i = 0; i < indexes.length; i += per) {
+    const part = indexes.slice(i, i + per), vals = part.map(valueOf).filter((v) => v != null);
+    if (!vals.length) continue;
+    const xs = part.map(xOf);
+    out.push({ x: (xs[0] + xs[xs.length - 1]) / 2, mean: vals.reduce((a, b) => a + b, 0) / vals.length, lo: Math.min(...vals), hi: Math.max(...vals) });
+  }
+  return out;
+}
+
+/* The card grows with the room it is given, and the canvas with the card. On a tall
+   screen that stretched the chart past reading: the card gets a ceiling, its other
+   content plus a canvas no taller than HIST_RATIO of its width. What is left of the
+   column goes to the spacing, then to its bottom, as for any block at its ceiling. */
+function capHistory() {
+  const card = $("sysCard"), cv = $("histCanvas");
+  if (!cv.clientWidth || card.classList.contains("compact")) { if (card.dataset.hmax != null) delete card.dataset.hmax; return; }
+  const ceiling = Math.round(card.offsetHeight - cv.offsetHeight + cv.clientWidth * HIST_RATIO);
+  if (Math.abs(Number(card.dataset.hmax ?? -1) - ceiling) > 2) card.dataset.hmax = String(ceiling);
+}
+
 export function initHistControls() {
   // the canvas takes the room its block is given: drawn again whenever that changes
-  new ResizeObserver(() => drawHistory()).observe($("histCanvas"));
+  new ResizeObserver(() => { capHistory(); drawHistory(); }).observe($("histCanvas"));
   initTabs("histRange", "r", () => histRange, (v) => { histRange = v; LS.set("vigie.histRange", v); });
   initTabs("histMetric", "m", () => histMetric, (v) => { histMetric = v; LS.set("vigie.histMetric", v); });
 }
@@ -271,17 +300,23 @@ export function drawHistory() {
   ctx.fillText(endTxt, endX, H - 3);
   ctx.textAlign = "left";
 
-  // curves, segment by segment (lines never cross a break)
+  // curves, segment by segment (lines never cross a break). Six hundred samples on a
+  // thousand pixels drew a scribble: points are grouped about every HIST_STEP pixels,
+  // the mean as the line and the low and high of each group as a faint band.
+  const per = Math.max(1, Math.round(hist.length / Math.max(1, (W - 38) / HIST_STEP)));
   for (const [idx, color] of series) {
-    ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.lineJoin = "round";
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1.8; ctx.lineJoin = "round";
     for (const seg of segs) {
-      ctx.beginPath(); let started = false;
-      for (const gi of seg) {
-        const v = hist[gi][idx]; if (v == null) continue;
-        const x = X(col[gi]), y = Y(v);
-        if (started) ctx.lineTo(x, y); else ctx.moveTo(x, y);
-        started = true;
+      const groups = groupSamples(seg, (gi) => hist[gi][idx], (gi) => X(col[gi]), per);
+      if (!groups.length) continue;
+      if (per > 1) {
+        ctx.globalAlpha = 0.18; ctx.beginPath();
+        groups.forEach((g, i) => (i ? ctx.lineTo(g.x, Y(g.hi)) : ctx.moveTo(g.x, Y(g.hi))));
+        for (let i = groups.length - 1; i >= 0; i--) ctx.lineTo(groups[i].x, Y(groups[i].lo));
+        ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
       }
+      ctx.beginPath();
+      groups.forEach((g, i) => (i ? ctx.lineTo(g.x, Y(g.mean)) : ctx.moveTo(g.x, Y(g.mean))));
       ctx.stroke();
     }
   }

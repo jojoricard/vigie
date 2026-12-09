@@ -261,9 +261,20 @@ function parseDay(value) {
   return out.sort((a, b) => a.time.localeCompare(b.time));
 }
 
+// How a heater already stores a day: how many slots, how wide each is (some firmwares
+// keep [minute, setpoint, 0] triplets), and setpoints in hundredths or not. A write in
+// another shape is refused, so it copies the one the heater holds.
+function shapeOf(stored) {
+  let slots;
+  try { slots = JSON.parse(stored); } catch { slots = null; }
+  if (!Array.isArray(slots) || !slots.length) return { length: MAX_SLOTS, width: 2, scale: 1 };
+  const width = Math.max(2, ...slots.map((p) => (Array.isArray(p) ? p.length : 2)));
+  return { length: slots.length, width, scale: slots.some((p) => Array.isArray(p) && Number(p[1]) > 40) ? 100 : 1 };
+}
+
 // Entries -> the string the heater stores. A day keeps at least one slot, and only
 // setpoints: the program of a heater has no "off" and no skipped entry.
-function encodeDay(day, entries, perDay) {
+function encodeDay(day, entries, perDay, shape = { length: MAX_SLOTS, width: 2, scale: 1 }) {
   if (!Array.isArray(entries) || !entries.length) throw new RangeError(`${day}: a day of the program needs at least one entry`);
   if (entries.length > perDay) throw new RangeError(`${day}: ${perDay} entries a day at most`);
   const pairs = entries.map((e) => {
@@ -271,10 +282,12 @@ function encodeDay(day, entries, perDay) {
     if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw new RangeError(`${day}: "${e && e.time}" is not HH:MM`);
     if (e.on === false || e.enabled === false) throw new RangeError(`${day}: the program of a heater only holds setpoints`);
     if (!Number.isFinite(Number(e.setpoint))) throw new RangeError(`${day}: an entry needs a setpoint`);
-    return [Number(m[1]) * 60 + Number(m[2]), Math.round(clamp(Number(e.setpoint), 7, 28) * 2) / 2];
+    const half = Math.round(clamp(Number(e.setpoint), 7, 28) * 2) / 2;
+    return [Number(m[1]) * 60 + Number(m[2]), Math.round(half * shape.scale * 100) / 100];
   }).sort((a, b) => a[0] - b[0]);
   if (new Set(pairs.map((p) => p[0])).size !== pairs.length) throw new RangeError(`${day}: two entries at the same time`);
-  return JSON.stringify([...pairs, ...Array(MAX_SLOTS - pairs.length).fill([0, 0])]);
+  const width = shape.width || 2, widen = (p) => [...p, ...Array(Math.max(0, width - p.length)).fill(0)];
+  return JSON.stringify([...pairs.map(widen), ...Array(Math.max(0, Math.max(shape.length, pairs.length) - pairs.length)).fill(widen([0, 0]))]);
 }
 
 const hasProgram = (values) => DAYS.every((_, i) => values[TOWEL.monday + i] != null);
@@ -316,7 +329,7 @@ function towelWrites(changes, values) {
     for (const [day, entries] of Object.entries(changes.schedule.days || {})) {
       const i = DAYS.indexOf(day);
       if (i < 0) throw new RangeError(`"${day}" is not a day`);
-      const value = encodeDay(day, entries, perDay);
+      const value = encodeDay(day, entries, perDay, shapeOf(values[TOWEL.monday + i]));
       // what the heater already holds is not written again
       if (JSON.stringify(parseDay(value)) !== JSON.stringify(parseDay(values[TOWEL.monday + i]))) out.push([TOWEL.monday + i, value]);
     }
@@ -501,4 +514,4 @@ function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, 
   return { capabilities, state, set, list };
 }
 
-module.exports = { create, normalize, capabilitiesOf, commandsFor, normalizeWater, waterCapabilities, waterWrites, awayPeriod, normalizeTowel, towelCapabilities, towelWrites, parseDay, encodeDay, normalizeDhw, dhwCapabilities, dhwCommands };
+module.exports = { create, normalize, capabilitiesOf, commandsFor, normalizeWater, waterCapabilities, waterWrites, awayPeriod, normalizeTowel, towelCapabilities, towelWrites, parseDay, encodeDay, shapeOf, normalizeDhw, dhwCapabilities, dhwCommands };

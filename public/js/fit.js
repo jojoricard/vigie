@@ -343,9 +343,12 @@ function naturalHeights(box, blocks) {
   return h;
 }
 // After a fit: what it was done for, and its own changes to the DOM forgotten.
+// What a block tells the engine besides its height: a ceiling set while the page runs
+// changes the fit without changing any height.
+const termsOf = (b) => ["grow", "hmax", "hmin", "hn", "hc", "hr", "prio", "rich"].map((k) => b.dataset[k] ?? "").join("|");
 function settle(box, forced) {
   const blocks = blocksOf(box).filter((b) => inView(box, b) && !b.classList.contains("fitHide"));
-  box._fitFor = { W: box.clientWidth, H: box.clientHeight, cols: forced || 0, blocks, heights: naturalHeights(box, blocks) };
+  box._fitFor = { W: box.clientWidth, H: box.clientHeight, cols: forced || 0, blocks, heights: naturalHeights(box, blocks), terms: blocks.map(termsOf) };
   if (touched) touched.takeRecords();
   box._touched = null;
 }
@@ -361,6 +364,7 @@ function unchanged(box) {
   if (changed.has(box)) return false;
   const blocks = blocksOf(box).filter((b) => inView(box, b) && !b.classList.contains("fitHide"));
   if (blocks.length !== was.blocks.length || blocks.some((b, i) => b !== was.blocks[i])) return false;
+  if (blocks.some((b, i) => termsOf(b) !== was.terms[i])) return false;
   const heights = naturalHeights(box, blocks);
   if (heights.some((h, i) => Math.abs(h - was.heights[i]) > 0.5)) return false;
   for (const b of changed) for (const l of listsOf(b)) fitRows(l);

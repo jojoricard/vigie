@@ -393,9 +393,16 @@ const TYPES = {
 
   /* A household appliance. `style`: "fridge" (two doors and their handles), "washer"
      (a round door), "oven" (a hob on top, a glass door), "unit" (a grille: the outdoor
-     unit of an air conditioner), or nothing for a plain case. */
+     unit of an air conditioner), "water-heater" (an upright tank with its control box
+     underneath), or nothing for a plain case. */
   appliance([w, d, h], p) {
     const k = kit(), c = colorOf(p.color, p.style === "fridge" ? MATERIALS.steel : MATERIALS.white);
+    if (p.style === "water-heater") {
+      const r = Math.min(w, d) / 2;
+      k.cyl(MATERIALS.grey, r * 0.55, Math.min(0.12, h * 0.15));
+      k.cyl(c, r, h - Math.min(0.12, h * 0.15), 0, 0, Math.min(0.12, h * 0.15));
+      return k.parts;
+    }
     k.box(c, w, d, h);
     if (p.style === "fridge") for (const sx of [-1, 1]) { k.box(c, w / 2 - 0.01, 0.015, h - 0.06, sx * w / 4, d / 2 + 0.008, 0.04); k.box(MATERIALS.charcoal, 0.015, 0.02, h * 0.3, sx * 0.04, d / 2 + 0.025, h * 0.45); }
     else if (p.style === "washer") k.parts.push({ shape: "cyl", size: [w * 0.6, w * 0.6, 0.03], at: [0, d / 2 + 0.015, h * 0.5], color: MATERIALS.charcoal, look: "solid", lie: true });
@@ -414,7 +421,9 @@ export const FURNITURE_TYPES = Object.keys(TYPES);
 export function furnitureParts(item) {
   const type = TYPES[item.type] ? item.type : "box", params = item.params || {};
   const built = TYPES[type](item.size, type === "box" ? { color: item.color || params.color } : params);
-  const limit = (TALL.has(type) ? TALL_LIMIT : FLOOR_LIMIT) - (item.elevation || 0), out = [];
+  // a water heater hangs high on its wall, and is there to be seen like a lamp
+  const tall = TALL.has(type) || (type === "appliance" && params.style === "water-heater");
+  const limit = (tall ? TALL_LIMIT : FLOOR_LIMIT) - (item.elevation || 0), out = [];
   for (const part of built) {
     // what is fixed to a wall is cut by the model, where that wall is cut for the view
     if (part.bound) { out.push(part); continue; }

@@ -263,6 +263,9 @@ test('furniture is cut with the walls, except what is meant to be seen above the
   assert.ok(lamp > CUT_HEIGHT && lamp <= CUT_HEIGHT + 0.5, 'a floor lamp shows its shade above it');
   assert.deepEqual(furnitureParts(item('art', { size: [0.5, 0.03, 0.4], elevation: 2.1 })), [], 'what hangs too high is not drawn');
   assert.ok(top(furnitureParts(item('cabinet', { size: [1, 0.4, 0.5], elevation: 0.9 }))) <= CUT_HEIGHT - 0.9, 'the cut counts from the floor, not from the item');
+  const tank = furnitureParts(item('appliance', { size: [0.5, 0.5, 0.8], elevation: 1.2, params: { style: 'water-heater' } }));
+  assert.ok(tank.length >= 1 && tank.every((p) => p.shape === 'cyl'), 'a water heater hung high is a tank');
+  assert.ok(top(tank) > CUT_HEIGHT - 1.2 && top(tank) <= CUT_HEIGHT + 0.5 - 1.2, 'and shows above the cut, as far as a lamp');
 });
 
 test('the parameters of a type change what is drawn', async () => {

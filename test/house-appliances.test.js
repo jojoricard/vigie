@@ -413,6 +413,15 @@ test('cozytouch: the program of a towel dryer is written day by day, only what c
   assert.deepEqual(cozytouch.towelWrites({ schedule: { days } }, values), [[100321, '[[360,20.5],[480,16],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0]]']],
     'Monday is what the heater holds already; a setpoint goes to the half degree');
   assert.deepEqual(cozytouch.towelWrites({ schedule: { enabled: false } }, values), [[184, '0']]);
+  // a heater that stores eight pairs in hundredths is written the same way
+  const hundredths = railMap({ 100322: '[[360,1900],[540,1550],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0]]' });
+  assert.deepEqual(cozytouch.towelWrites({ schedule: { days: { wed: [{ time: '06:15', setpoint: 21 }, { time: '07:30', setpoint: 17.5 }] } } }, hundredths),
+    [[100322, '[[375,2100],[450,1750],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0]]']]);
+  assert.deepEqual(cozytouch.shapeOf('nothing'), { length: 10, width: 2, scale: 1 });
+  // and one that keeps [minute, setpoint, 0] triplets gets triplets back
+  const triplets = railMap({ 100323: '[[360,19,0],[540,15.5,0],[0,0,0],[0,0,0]]' });
+  assert.deepEqual(cozytouch.towelWrites({ schedule: { days: { thu: [{ time: '06:15', setpoint: 21 }, { time: '07:30', setpoint: 17 }] } } }, triplets),
+    [[100323, '[[375,21,0],[450,17,0],[0,0,0],[0,0,0]]']]);
   const refused = (day, entries) => assert.throws(() => cozytouch.towelWrites({ schedule: { days: { [day]: entries } } }, values), RangeError);
   refused('mon', []);
   refused('mon', [{ time: '7:30', setpoint: 17 }]);
