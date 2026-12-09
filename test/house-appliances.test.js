@@ -368,6 +368,120 @@ test('cozytouch: the account lists what it has on the newer cloud when the older
   await assert.rejects(nothing.list(), /wrong email or password/);
 });
 
+/* ---------- Towel dryer with its own Wi-Fi ---------- */
+
+const RAIL = { id: 'rail', name: 'Towel rail', type: 'heater', deviceId: 4242 };
+const DAY = '[[375,21],[450,17],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0]]';
+const railValues = (over = {}) => Object.entries({
+  7: '4', 40: '17', 160: '7', 161: '28', 117: '18.5', 153: '1', 184: '1', 157: '0', 158: '120', 104044: '0', 104050: '1', 306: '6',
+  100320: DAY, 100321: DAY, 100322: DAY, 100323: DAY, 100324: DAY, 100325: '[[480,21],[600,17],[0,0]]', 100326: '[[480,21],[600,17],[0,0]]', ...over,
+}).filter(([, value]) => value !== undefined).map(([capabilityId, value]) => ({ capabilityId: Number(capabilityId), value }));
+const railMap = (over) => Object.fromEntries(railValues(over).map((c) => [c.capabilityId, c.value]));
+
+test('cozytouch: a towel dryer on the newer cloud reads as a heater, its program as the units write theirs', async () => {
+  const cloud = fakeAtlantic({ caps: railValues() });
+  const s = await cloud.driver.state(RAIL);
+  assert.deepEqual({ ...s, schedule: undefined }, { reachable: true, on: true, mode: 'schedule', setpoint: 17, temperature: 18.5, heating: true, boost: false, windowDetection: true, schedule: undefined });
+  assert.equal(s.schedule.enabled, true);
+  assert.equal(s.schedule.perDay, 6);
+  assert.deepEqual(s.schedule.days.mon, [
+    { time: '06:15', enabled: true, on: true, mode: 'heat', setpoint: 21, fan: null },
+    { time: '07:30', enabled: true, on: true, mode: 'heat', setpoint: 17, fan: null },
+  ]);
+  assert.deepEqual(s.schedule.days.sat.map((e) => e.time), ['08:00', '10:00']);
+  assert.deepEqual(await cloud.driver.capabilities(RAIL), {
+    on: { type: 'boolean' }, mode: { options: ['off', 'manual', 'schedule'] }, setpoint: { min: 7, max: 28, step: 0.5 },
+    boost: { type: 'boolean' }, schedule: { type: 'program', perDay: 6, modes: ['heat'] },
+  });
+  // the same account, a water heater: its numbers, not these
+  assert.equal((await fakeAtlantic().driver.state(HEATER)).mode, 'eco');
+});
+
+test('cozytouch: a day of hundredths, an empty day, and a heater with no program', () => {
+  assert.deepEqual(cozytouch.parseDay('[[0,1950],[0,0]]').map((e) => [e.time, e.setpoint]), [['00:00', 19.5]], 'above 40 it is hundredths');
+  assert.deepEqual(cozytouch.parseDay('not json'), []);
+  const plain = railMap({ 184: undefined, 100320: undefined, 306: undefined });
+  assert.equal(cozytouch.normalizeTowel(plain).schedule, undefined);
+  assert.deepEqual(cozytouch.towelCapabilities(plain).mode.options, ['off', 'manual']);
+  assert.equal(cozytouch.normalizeTowel(railMap({ 7: '0' })).mode, 'off');
+  assert.equal(cozytouch.normalizeTowel(railMap({ 184: '0' })).mode, 'manual');
+});
+
+test('cozytouch: the program of a towel dryer is written day by day, only what changed', () => {
+  const values = railMap();
+  const days = { mon: [{ time: '07:30', setpoint: 17 }, { time: '06:15', setpoint: 21 }], tue: [{ time: '06:00', setpoint: 20.25 }, { time: '08:00', setpoint: 16 }] };
+  assert.deepEqual(cozytouch.towelWrites({ schedule: { days } }, values), [[100321, '[[360,20.5],[480,16],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0],[0,0]]']],
+    'Monday is what the heater holds already; a setpoint goes to the half degree');
+  assert.deepEqual(cozytouch.towelWrites({ schedule: { enabled: false } }, values), [[184, '0']]);
+  const refused = (day, entries) => assert.throws(() => cozytouch.towelWrites({ schedule: { days: { [day]: entries } } }, values), RangeError);
+  refused('mon', []);
+  refused('mon', [{ time: '7:30', setpoint: 17 }]);
+  refused('mon', [{ time: '07:30', setpoint: 17 }, { time: '07:30', setpoint: 18 }]);
+  refused('mon', [{ time: '07:30', on: false }]);
+  refused('mon', Array.from({ length: 7 }, (_, i) => ({ time: `0${i}:00`, setpoint: 18 })));
+  refused('someday', [{ time: '07:30', setpoint: 17 }]);
+});
+
+test('cozytouch: modes, a setpoint held over the program, and the boost of a towel dryer', () => {
+  const w = (changes, over) => cozytouch.towelWrites(changes, railMap(over));
+  assert.deepEqual(w({ on: false }), [[7, '0']]);
+  assert.deepEqual(w({ mode: 'manual' }), [[184, '0']]);
+  assert.deepEqual(w({ on: true }, { 7: '0', 184: '0' }), [[7, '4'], [184, '0']], 'turned on from off: heating, by hand');
+  assert.deepEqual(w({ mode: 'schedule' }, { 7: '0' }), [[7, '4'], [184, '1']]);
+  assert.deepEqual(w({ setpoint: 19 }), [[158, '120'], [157, '1'], [40, '19']], 'on its program: held over it for the time the heater keeps');
+  assert.deepEqual(w({ setpoint: 40 }, { 184: '0' }), [[40, '28']], 'by hand: written, within its range');
+  assert.deepEqual(w({ boost: true }), [[104044, '1']]);
+});
+
+test('cozytouch: changes of a towel dryer are capability writes, and never an absence of the account', async () => {
+  const cloud = fakeAtlantic({ caps: railValues() });
+  await cloud.driver.set(RAIL, { boost: true, away: null });
+  assert.deepEqual(cloud.calls.filter((c) => c.path.endsWith('/writecapability')).map((c) => c.body), [{ capabilityId: 104044, deviceId: 4242, value: '1' }]);
+  assert.equal(cloud.calls.filter((c) => c.method === 'PUT').length, 0);
+});
+
+/* ---------- Water heater behind a modbuslink bridge (Overkiz) ---------- */
+
+const MBL = {
+  'modbuslink:DHWModeState': 'autoMode', 'modbuslink:DHWBoostModeState': 'off', 'modbuslink:DHWAbsenceModeState': 'off',
+  'core:WaterTargetTemperatureState': 55, 'modbuslink:MiddleWaterTemperatureState': 48.5,
+  'core:MinimalTemperatureManualModeState': 50, 'core:MaximalTemperatureManualModeState': 62,
+  'modbuslink:NumberOfShowerRemainingState': 2, 'modbuslink:RemainingHotWaterState': 60,
+};
+
+test('cozytouch: a modbuslink water heater reads its mode, water, showers and energy', () => {
+  assert.deepEqual(cozytouch.normalizeDhw(MBL, { 'core:ElectricEnergyConsumptionState': 123456 }), {
+    reachable: true, on: true, mode: 'eco', setpoint: 55, temperature: 48.5, showersLeft: 2, hotWater: 60, boost: false, away: null, energyKwh: 123.5,
+  });
+  assert.equal(cozytouch.normalizeDhw({ ...MBL, 'modbuslink:DHWModeState': 'manualEcoInactive' }).mode, 'manual');
+  assert.equal(cozytouch.normalizeDhw({ ...MBL, 'modbuslink:DHWModeState': 'manualEcoActive' }).mode, 'eco');
+  assert.equal(cozytouch.normalizeDhw({ ...MBL, 'modbuslink:DHWBoostModeState': 'prog' }).boost, true);
+  const away = cozytouch.normalizeDhw({ ...MBL, 'modbuslink:DHWAbsenceModeState': 'prog',
+    'core:AbsenceStartDateState': { year: 2030, month: 3, day: 1, hour: 8, minute: 0, second: 0 }, 'core:AbsenceEndDateState': { year: 2030, month: 3, day: 9, hour: 0, minute: 0, second: 0 } }, {}, Date.parse('2030-01-01T00:00:00Z'));
+  assert.equal(away.away.from, new Date(2030, 2, 1, 8).toISOString());
+  assert.equal(away.away.pending, true);
+});
+
+test('cozytouch: a modbuslink water heater offers what it declares', () => {
+  const dev = { states: Object.entries(MBL).map(([name, value]) => ({ name, value })), definition: { commands: ['setDHWMode', 'setTargetDHWTemperature', 'setBoostMode', 'setAbsenceMode', 'setAbsenceStartDate', 'setAbsenceEndDate'].map((commandName) => ({ commandName })) } };
+  assert.deepEqual(cozytouch.dhwCapabilities(dev), { mode: { options: ['manual', 'eco'] }, setpoint: { min: 50, max: 62, step: 1 }, boost: { type: 'boolean' }, away: { type: 'period' } });
+  assert.deepEqual(cozytouch.dhwCapabilities({ states: [], definition: { commands: [{ commandName: 'setDHWMode' }] } }), { mode: { options: ['manual', 'eco'] } });
+});
+
+test('cozytouch: changes of a modbuslink water heater are one execution of commands', () => {
+  const names = (changes, states = MBL) => cozytouch.dhwCommands(changes, states, Date.parse('2030-01-01T00:00:00Z')).map((c) => [c.name, c.parameters[0]]);
+  assert.deepEqual(names({ mode: 'manual' }), [['setDHWMode', 'manualEcoInactive']]);
+  assert.deepEqual(names({ mode: 'eco' }, { ...MBL, 'modbuslink:DHWBoostModeState': 'on', 'modbuslink:DHWAbsenceModeState': 'prog' }), [['setAbsenceMode', 'off'], ['setBoostMode', 'off'], ['setDHWMode', 'autoMode']], 'a mode ends the absence and the boost');
+  assert.deepEqual(names({ setpoint: 70 }), [['setTargetDHWTemperature', 62]]);
+  assert.deepEqual(names({ boost: true }), [['setBoostMode', 'on']]);
+  assert.deepEqual(names({ away: null }), [['setAbsenceMode', 'off']]);
+  const away = cozytouch.dhwCommands({ away: { from: '2030-03-01T08:00:00.000Z', to: '2030-03-09T00:00:00.000Z' } }, MBL, Date.parse('2030-01-01T00:00:00Z'));
+  assert.deepEqual(away.map((c) => c.name), ['setDateTime', 'setAbsenceStartDate', 'setAbsenceEndDate', 'setAbsenceMode']);
+  assert.equal(away[1].parameters[0].day, new Date('2030-03-01T08:00:00.000Z').getDate());
+  assert.equal(away[3].parameters[0], 'prog');
+  assert.throws(() => cozytouch.dhwCommands({ away: { from: '2030-03-09T00:00:00Z', to: '2030-03-01T00:00:00Z' } }, MBL), RangeError);
+});
+
 /* ---------- In the service ---------- */
 
 test('service: the new appliances are devices like the others, and a scene can turn the television on or off', async () => {

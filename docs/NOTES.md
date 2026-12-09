@@ -217,6 +217,10 @@ Daikin (BRP069 and BRP072 adapters, local API without a key):
 
 Cozytouch (Atlantic, Thermor, Sauter, through the Overkiz cloud): written after pyoverkiz and Home Assistant's integration for an electric towel dryer, and only tested on simulated answers until a heater is installed. Off until its credentials are in the config. Boost and drying are one "temporary state" of the heater: leaving either goes back to plain heating.
 
+A towel dryer with its own Wi-Fi is not on Overkiz but on Atlantic's newer API, with the numbers of the electric heaters in gduteil/cozytouch. Its weekly program, seven capabilities of "[[minutes,setpoint],…]", is handed over in the shape of an air conditioner's (entries that turn on in heat at a setpoint), so the program editor of the House tab works on it unchanged. A day keeps at least one entry and holds only setpoints. A setpoint changed while it follows its program is held over the program, as the vendor app does. The type of the device in the config ("heater" or "water") says which numbers to read, since the account lists both the same way.
+
+A water heater behind a modbuslink bridge is on Overkiz, after Home Assistant's AtlanticDomesticHotWaterProductionMBLComponent: manual or eco, a setpoint, the boost, an absence with its two dates, the showers and the hot water left, and the energy of its sibling counter (#2). An absence goes out as one execution with the clock of the heater set first: as separate calls the API answers "too many requests".
+
 Security: the service will leave the PC, so it has a token from the start. Listening on the machine only, local callers need none, as for the agent. On a network address every request needs it, and the service refuses to start without one. A page of another site is refused unless it holds the token. The one GET that acts, to run a scene from a button, always asks for the token. Heating devices ask for confirmation for anything that costs (turning on, changing a running unit), never for turning off.
 
 The service writes no file: the lamps found by a scan are kept in memory.

@@ -1,12 +1,16 @@
 /* Atlantic, Thermor and Sauter heaters through the Cozytouch cloud (Overkiz platform),
  * after the open-source pyoverkiz library and Home Assistant's overkiz integration.
- * Written for an electric towel dryer. Only created when house.cozytouch is configured.
- * Config of a device: { driver: "cozytouch", deviceURL: "io://…#1" } or { label }.
+ * Written for an electric towel dryer, and a water heater behind a modbuslink bridge.
+ * Only created when house.cozytouch is configured.
+ * Config of a device: { driver: "cozytouch", deviceURL: "io://…#1" } or { label }; the
+ * type of the device ("heater" or "water") says which states and commands it has.
  *
  * Appliances with their own Wi-Fi, without a bridge, are not on Overkiz: the same
  * account reads them on Atlantic's newer API, after the open-source gduteil/cozytouch
  * integration. A device there has a number, and its state is a list of numbered
- * capabilities. Written for a water heater: { driver: "cozytouch", deviceId: 123456 }. */
+ * capabilities. Written for a water heater ({ type: "water", deviceId: 123456 }) and a
+ * towel dryer with its own Wi-Fi ({ type: "heater", deviceId: 123456 }): the type of the
+ * device says which numbers to read, since the account lists both the same way. */
 const { DeviceError, request, parseJson, clamp } = require('../util');
 
 const ATLANTIC_API = 'https://apis.groupe-atlantic.com';
@@ -83,6 +87,79 @@ function commandsFor(changes, states) {
   return out;
 }
 
+/* ---- Overkiz: a water heater behind a modbuslink bridge ----
+ * After Home Assistant's overkiz integration (AtlanticDomesticHotWaterProductionMBLComponent).
+ * Its energy counter is a sibling device, the same URL ending in #2. */
+const DHW = {
+  mode: 'modbuslink:DHWModeState', boost: 'modbuslink:DHWBoostModeState', absence: 'modbuslink:DHWAbsenceModeState',
+  target: 'core:WaterTargetTemperatureState', middle: 'modbuslink:MiddleWaterTemperatureState',
+  min: 'core:MinimalTemperatureManualModeState', max: 'core:MaximalTemperatureManualModeState',
+  showersLeft: 'modbuslink:NumberOfShowerRemainingState', hotWater: 'modbuslink:RemainingHotWaterState',
+  absenceStart: 'core:AbsenceStartDateState', absenceEnd: 'core:AbsenceEndDateState', energy: 'core:ElectricEnergyConsumptionState',
+};
+const DHW_COMMAND = { mode: 'setDHWMode', target: 'setTargetDHWTemperature', boost: 'setBoostMode', absence: 'setAbsenceMode', start: 'setAbsenceStartDate', end: 'setAbsenceEndDate', clock: 'setDateTime' };
+// "manualEcoActive" is eco held by hand: both it and the auto mode read as eco
+const DHW_MODE = { autoMode: 'eco', manualEcoActive: 'eco', manualEcoInactive: 'manual' };
+const DHW_MODE_PARAM = { eco: 'autoMode', manual: 'manualEcoInactive' };
+const DHW_ENERGY_INDEX = '2';
+const active = (v) => v === 'on' || v === 'prog';
+
+// The heater keeps its dates as local wall-clock fields, the way its own clock counts.
+const fromFields = (f) => f && f.year ? new Date(f.year, f.month - 1, f.day, f.hour || 0, f.minute || 0, f.second || 0).toISOString() : null;
+const toFields = (date) => {
+  const d = new Date(date);
+  return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds(), weekday: (d.getDay() + 6) % 7 };
+};
+
+function normalizeDhw(states, sensor = {}, at = Date.now()) {
+  const num = (k) => states[k] == null || !Number.isFinite(Number(states[k])) ? null : Number(states[k]);
+  const out = { reachable: true, on: true, mode: DHW_MODE[states[DHW.mode]] || null, setpoint: num(DHW.target), temperature: num(DHW.middle), showersLeft: num(DHW.showersLeft), hotWater: num(DHW.hotWater) };
+  if (states[DHW.boost] != null) out.boost = active(states[DHW.boost]);
+  if (states[DHW.absence] != null) {
+    const from = fromFields(states[DHW.absenceStart]), to = fromFields(states[DHW.absenceEnd]);
+    out.away = active(states[DHW.absence]) ? { from, to, pending: !!from && Date.parse(from) > at } : null;
+  }
+  if (sensor[DHW.energy] != null && Number.isFinite(Number(sensor[DHW.energy]))) out.energyKwh = Math.round(Number(sensor[DHW.energy]) / 100) / 10;
+  return out;
+}
+
+function dhwCapabilities(dev) {
+  const has = commandsOf(dev), states = valuesOf(dev.states), caps = {};
+  if (has.has(DHW_COMMAND.mode)) caps.mode = { options: ['manual', 'eco'] };
+  if (has.has(DHW_COMMAND.target)) caps.setpoint = { min: Number(states[DHW.min]) || 50, max: Number(states[DHW.max]) || 65, step: 1 };
+  if (has.has(DHW_COMMAND.boost)) caps.boost = { type: 'boolean' };
+  if (has.has(DHW_COMMAND.absence) && has.has(DHW_COMMAND.start) && has.has(DHW_COMMAND.end)) caps.away = { type: 'period' };
+  return caps;
+}
+
+// Changes -> Overkiz commands, sent in one execution: the API answers "too many
+// requests" when the absence goes out as separate calls.
+function dhwCommands(changes, states, at = Date.now()) {
+  const out = [];
+  const cmd = (name, ...parameters) => out.push({ name, parameters });
+  if (changes.away !== undefined) {
+    const period = awayPeriod(changes.away);
+    if (period) {
+      cmd(DHW_COMMAND.clock, toFields(at));
+      cmd(DHW_COMMAND.start, toFields(period[0] * 1000));
+      cmd(DHW_COMMAND.end, toFields(period[1] * 1000));
+      cmd(DHW_COMMAND.absence, 'prog');
+    } else cmd(DHW_COMMAND.absence, 'off');
+  }
+  if (changes.mode) {
+    // a mode chosen ends the absence and the boost, as the vendor app does
+    if (changes.away === undefined && active(states[DHW.absence])) cmd(DHW_COMMAND.absence, 'off');
+    if (changes.boost == null && active(states[DHW.boost])) cmd(DHW_COMMAND.boost, 'off');
+    cmd(DHW_COMMAND.mode, DHW_MODE_PARAM[changes.mode]);
+  }
+  if (changes.setpoint != null) {
+    const lo = Number(states[DHW.min]) || 50, hi = Number(states[DHW.max]) || 65;
+    cmd(DHW_COMMAND.target, Math.round(clamp(Number(changes.setpoint), lo, hi)));
+  }
+  if (changes.boost != null) cmd(DHW_COMMAND.boost, changes.boost ? 'on' : 'off');
+  return out;
+}
+
 /* ---- The newer cloud: a water heater ----
  * Capability numbers as the reference integration names them: 87 the mode, 165 the
  * boost, 227 or 152 the absence with its window in 226 or 222 as "[start,end]" in
@@ -147,6 +224,114 @@ function awayPeriod(away) {
   const from = Math.floor(Date.parse(away.from) / 1000), to = Math.floor(Date.parse(away.to) / 1000);
   if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) throw new RangeError('"away" needs a "from" and a later "to"');
   return [from, to];
+}
+
+/* ---- The newer cloud: an electric towel dryer or radiator ----
+ * Numbers after the reference integration (capability_table.py, "electric heaters"):
+ * 7 on (0) or heating (4), 40 the setpoint between 160 and 161 with its step in 294,
+ * 117 the probe, 153 the element heating now, 184 following the weekly program,
+ * 157 a setpoint held over the program for 158 minutes, 104044 the boost,
+ * 104050 open window detection, and 100320 to 100326 the program of each day from
+ * Monday, stored as "[[minutes,setpoint],…]" padded with [0,0], 306 slots a day. */
+const TOWEL = { power: 7, setpoint: 40, min: 160, max: 161, step: 294, temperature: 117, heating: 153, program: 184, override: 157, overrideTime: 158, boost: 104044, window: 104050, perDay: 306, monday: 100320 };
+const DAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+// what every program captured by the reference holds; 306 may only lower it
+const MAX_SLOTS = 10;
+
+const numberOf = (values, id) => values[id] == null || values[id] === '' || !Number.isFinite(Number(values[id])) ? null : Number(values[id]);
+const flag = (values, id) => values[id] == null ? null : ['1', 'true'].includes(String(values[id]));
+const slotsPerDay = (values) => { const n = numberOf(values, TOWEL.perDay); return n > 0 && n < MAX_SLOTS ? n : MAX_SLOTS; };
+
+// "[[390,21],[1020,17],[0,0]]" -> entries shaped like those of an air conditioner,
+// so the program editor of the page draws and edits them as it does for the units.
+function parseDay(value) {
+  let pairs;
+  try { pairs = JSON.parse(value); } catch { return []; }
+  if (!Array.isArray(pairs)) return [];
+  const out = [];
+  for (const pair of pairs) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    const [minute, raw] = pair.map(Number);
+    // a pair of zeroes ends the day: a real midnight slot never asks for 0 °C
+    if (minute === 0 && raw === 0) break;
+    // some firmwares store hundredths, which the vendor app divides when above 40
+    const setpoint = raw > 40 ? raw / 100 : raw;
+    out.push({ time: `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`, enabled: true, on: true, mode: 'heat', setpoint, fan: null });
+  }
+  return out.sort((a, b) => a.time.localeCompare(b.time));
+}
+
+// Entries -> the string the heater stores. A day keeps at least one slot, and only
+// setpoints: the program of a heater has no "off" and no skipped entry.
+function encodeDay(day, entries, perDay) {
+  if (!Array.isArray(entries) || !entries.length) throw new RangeError(`${day}: a day of the program needs at least one entry`);
+  if (entries.length > perDay) throw new RangeError(`${day}: ${perDay} entries a day at most`);
+  const pairs = entries.map((e) => {
+    const m = /^(\d{2}):(\d{2})$/.exec(e && e.time || '');
+    if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw new RangeError(`${day}: "${e && e.time}" is not HH:MM`);
+    if (e.on === false || e.enabled === false) throw new RangeError(`${day}: the program of a heater only holds setpoints`);
+    if (!Number.isFinite(Number(e.setpoint))) throw new RangeError(`${day}: an entry needs a setpoint`);
+    return [Number(m[1]) * 60 + Number(m[2]), Math.round(clamp(Number(e.setpoint), 7, 28) * 2) / 2];
+  }).sort((a, b) => a[0] - b[0]);
+  if (new Set(pairs.map((p) => p[0])).size !== pairs.length) throw new RangeError(`${day}: two entries at the same time`);
+  return JSON.stringify([...pairs, ...Array(MAX_SLOTS - pairs.length).fill([0, 0])]);
+}
+
+const hasProgram = (values) => DAYS.every((_, i) => values[TOWEL.monday + i] != null);
+
+function normalizeTowel(values) {
+  const on = numberOf(values, TOWEL.power) !== 0;
+  const out = {
+    reachable: true, on, mode: !on ? 'off' : flag(values, TOWEL.program) ? 'schedule' : 'manual',
+    setpoint: numberOf(values, TOWEL.setpoint), temperature: numberOf(values, TOWEL.temperature),
+  };
+  if (values[TOWEL.heating] != null) out.heating = String(values[TOWEL.heating]) === '1';
+  if (values[TOWEL.boost] != null) out.boost = flag(values, TOWEL.boost);
+  if (values[TOWEL.window] != null) out.windowDetection = flag(values, TOWEL.window);
+  if (hasProgram(values)) {
+    out.schedule = { enabled: !!flag(values, TOWEL.program), perDay: slotsPerDay(values), days: Object.fromEntries(DAYS.map((d, i) => [d, parseDay(values[TOWEL.monday + i])])) };
+  }
+  return out;
+}
+
+function towelCapabilities(values) {
+  const caps = { on: { type: 'boolean' }, mode: { options: ['off', 'manual', ...(values[TOWEL.program] != null ? ['schedule'] : [])] } };
+  caps.setpoint = { min: numberOf(values, TOWEL.min) ?? 7, max: numberOf(values, TOWEL.max) ?? 28, step: numberOf(values, TOWEL.step) || 0.5 };
+  if (values[TOWEL.boost] != null) caps.boost = { type: 'boolean' };
+  if (hasProgram(values)) caps.schedule = { type: 'program', perDay: slotsPerDay(values), modes: ['heat'] };
+  return caps;
+}
+
+// Changes -> capability writes, in order. Days left out of a program keep theirs.
+function towelWrites(changes, values) {
+  const out = [];
+  const mode = changes.mode || (changes.on === false ? 'off' : changes.on === true && numberOf(values, TOWEL.power) === 0 ? 'manual' : null);
+  if (mode === 'off') out.push([TOWEL.power, '0']);
+  else if (mode) {
+    if (numberOf(values, TOWEL.power) === 0) out.push([TOWEL.power, '4']);
+    out.push([TOWEL.program, mode === 'schedule' ? '1' : '0']);
+  }
+  if (changes.schedule) {
+    const perDay = slotsPerDay(values);
+    for (const [day, entries] of Object.entries(changes.schedule.days || {})) {
+      const i = DAYS.indexOf(day);
+      if (i < 0) throw new RangeError(`"${day}" is not a day`);
+      const value = encodeDay(day, entries, perDay);
+      // what the heater already holds is not written again
+      if (JSON.stringify(parseDay(value)) !== JSON.stringify(parseDay(values[TOWEL.monday + i]))) out.push([TOWEL.monday + i, value]);
+    }
+    if (changes.schedule.enabled != null && !mode) out.push([TOWEL.program, changes.schedule.enabled ? '1' : '0']);
+  }
+  if (changes.setpoint != null) {
+    // on its program a new setpoint is held over it, as the vendor app does
+    if ((mode || (flag(values, TOWEL.program) ? 'schedule' : 'manual')) === 'schedule' && values[TOWEL.override] != null) {
+      if (values[TOWEL.overrideTime] != null) out.push([TOWEL.overrideTime, String(values[TOWEL.overrideTime])]);
+      out.push([TOWEL.override, '1']);
+    }
+    out.push([TOWEL.setpoint, String(clamp(Number(changes.setpoint), numberOf(values, TOWEL.min) ?? 7, numberOf(values, TOWEL.max) ?? 28))]);
+  }
+  if (changes.boost != null) out.push([TOWEL.boost, changes.boost ? '1' : '0']);
+  return out;
 }
 
 function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
@@ -233,7 +418,7 @@ function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, 
   }
   async function setNewer(device, changes) {
     const dev = await findNewer(device), setup = await homeSetup();
-    if (changes.away !== undefined) {
+    if (changes.away !== undefined && device.type !== 'heater') {
       // the absence belongs to the home: the account takes it first, then the heater mirrors it
       const period = awayPeriod(changes.away);
       await newer('PUT', `v2/setups/${encodeURIComponent(setup.id)}`, {
@@ -241,7 +426,8 @@ function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, 
         absence: period ? { startDate: period[0], endDate: period[1] } : {},
       });
     }
-    for (const [capabilityId, value] of waterWrites(changes, capabilityValues(dev), now())) await write(dev.deviceId, capabilityId, value);
+    const writes = device.type === 'heater' ? towelWrites(changes, capabilityValues(dev)) : waterWrites(changes, capabilityValues(dev), now());
+    for (const [capabilityId, value] of writes) await write(dev.deviceId, capabilityId, value);
     home.at = -Infinity;
   }
 
@@ -264,8 +450,17 @@ function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, 
   }
 
   async function state(device) {
-    if (device.deviceId != null) return normalizeWater(capabilityValues(await findNewer(device)));
+    if (device.deviceId != null) {
+      const values = capabilityValues(await findNewer(device));
+      return device.type === 'heater' ? normalizeTowel(values) : normalizeWater(values);
+    }
     const dev = await find(device);
+    if (device.type === 'water') {
+      const energyURL = dev.deviceURL.replace(/#\d+$/, '#' + DHW_ENERGY_INDEX);
+      const hasEnergy = energyURL !== dev.deviceURL && (await devices()).some((d) => d.deviceURL === energyURL);
+      const [own, sensor] = await Promise.all([states(dev.deviceURL), hasEnergy ? states(energyURL) : {}]);
+      return normalizeDhw(own, sensor, now());
+    }
     const sensorURL = dev.deviceURL.replace(/#\d+$/, '#' + SENSOR_INDEX);
     const hasSensor = sensorURL !== dev.deviceURL && (await devices()).some((d) => d.deviceURL === sensorURL);
     const [own, sensor] = await Promise.all([states(dev.deviceURL), hasSensor ? states(sensorURL) : {}]);
@@ -278,13 +473,18 @@ function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, 
   async function set(device, changes) {
     if (device.deviceId != null) return setNewer(device, changes);
     const dev = await find(device);
-    const commands = commandsFor(changes, await states(dev.deviceURL));
+    const current = await states(dev.deviceURL);
+    const commands = device.type === 'water' ? dhwCommands(changes, current, now()) : commandsFor(changes, current);
     if (!commands.length) return;
     await api('POST', 'exec/apply', { label: 'house', actions: [{ deviceURL: dev.deviceURL, commands }] });
     statesCache.delete(dev.deviceURL);
   }
 
-  const capabilities = async (device) => device.deviceId != null ? waterCapabilities(capabilityValues(await findNewer(device))) : capabilitiesOf(await find(device));
+  async function capabilities(device) {
+    if (device.deviceId == null) return device.type === 'water' ? dhwCapabilities(await find(device)) : capabilitiesOf(await find(device));
+    const values = capabilityValues(await findNewer(device));
+    return device.type === 'heater' ? towelCapabilities(values) : waterCapabilities(values);
+  }
 
   // Every device of the account, on both clouds, to fill the config. An account may
   // have nothing on one of them: that one is then left out, not an error.
@@ -301,4 +501,4 @@ function create({ username, password, fetch: fetchImpl = fetch, now = Date.now, 
   return { capabilities, state, set, list };
 }
 
-module.exports = { create, normalize, capabilitiesOf, commandsFor, normalizeWater, waterCapabilities, waterWrites, awayPeriod };
+module.exports = { create, normalize, capabilitiesOf, commandsFor, normalizeWater, waterCapabilities, waterWrites, awayPeriod, normalizeTowel, towelCapabilities, towelWrites, parseDay, encodeDay, normalizeDhw, dhwCapabilities, dhwCommands };
