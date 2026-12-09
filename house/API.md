@@ -350,7 +350,7 @@ A piece of furniture is an instance of a type, with its parameters. The types ar
 | `plant` | a round pot, stems that each carry a large leaf: `pot`, `leaves`, `stems` (3 to 12), `pebbles` (`false` for bare soil), `stakes` (a number of canes) |
 | `kitchen` | a run of kitchen units, always at the standard height whatever the size says (worktop at 0.90 m, plinth under it): `body`, `top`, `doors`, `hob` and `sink` (each `[from, to]` as fractions of the width), `uppers` (`true`, or a number of doors: wall units from 1.40 to 2.10 m, fixed to the wall behind the run), `splash` (the color of the splashback under them) |
 | `toilet`, `radiator` | `color` |
-| `appliance` | `style`: `fridge`, `washer`, `oven`, `unit` (the outdoor unit of an air conditioner), `water-heater` (an upright tank, drawn above the cut like a lamp since it hangs high). `color` |
+| `appliance` | `style`: `fridge`, `washer`, `oven`, `unit` (the outdoor unit of an air conditioner), `water-heater` (a flat tank hung on a wall, drawn above the cut like a lamp since it hangs high). `color` |
 | `slats` | wooden slats on a wall: `color`, `backing`, `slat` (width), `pitch` |
 | `curtain` | a sheer curtain placed by hand, for a window the plan does not describe. A window of the plan takes `curtain` on its opening instead: `color` |
 | `art` | a canvas or a frame on a wall: `color`, `frame`, or `mirror: true`, `round: true` |

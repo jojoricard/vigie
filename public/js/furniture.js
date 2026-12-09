@@ -393,14 +393,15 @@ const TYPES = {
 
   /* A household appliance. `style`: "fridge" (two doors and their handles), "washer"
      (a round door), "oven" (a hob on top, a glass door), "unit" (a grille: the outdoor
-     unit of an air conditioner), "water-heater" (an upright tank with its control box
-     underneath), or nothing for a plain case. */
+     unit of an air conditioner), "water-heater" (a flat tank hung on a wall, its top
+     trimmed in grey and its display low on the front), or nothing for a plain case. */
   appliance([w, d, h], p) {
     const k = kit(), c = colorOf(p.color, p.style === "fridge" ? MATERIALS.steel : MATERIALS.white);
     if (p.style === "water-heater") {
-      const r = Math.min(w, d) / 2;
-      k.cyl(MATERIALS.grey, r * 0.55, Math.min(0.12, h * 0.15));
-      k.cyl(c, r, h - Math.min(0.12, h * 0.15), 0, 0, Math.min(0.12, h * 0.15));
+      const trim = Math.min(0.04, h * 0.05);
+      k.box(c, w, d, h - trim);
+      k.box(MATERIALS.grey, w, d, trim, 0, 0, h - trim);
+      k.box(MATERIALS.screen, Math.min(0.09, w * 0.2), 0.01, Math.min(0.09, h * 0.1), 0, d / 2 + 0.005, h * 0.12);
       return k.parts;
     }
     k.box(c, w, d, h);
